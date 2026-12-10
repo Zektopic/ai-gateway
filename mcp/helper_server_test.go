@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"testing"
+	"time"
 
 	mcpgo "github.com/mark3labs/mcp-go/mcp"
 )
@@ -25,6 +26,17 @@ const (
 	// server that gives up its error stream at startup. The gateway sees EOF
 	// before the server is ever ready.
 	helperModeStderrClosed = "stderr-closed"
+	// helperModeStatelessReply models a server that speaks the stateless
+	// 2026-07-28 revision: it answers server/discover with it, and answers
+	// initialize with it whatever the client asked for. The library accepts
+	// either answer and switches the session to the core without ping.
+	helperModeStatelessReply = "stateless-reply"
+	// helperModeStderrOnExit keeps writing to stderr for a while after stdin
+	// closes, the way a server logs its own shutdown. Each write probes whether
+	// the gateway still reads stderr: if teardown closes it, the first write
+	// after that raises SIGPIPE and the helper dies of it, whenever the close
+	// lands inside the window.
+	helperModeStderrOnExit = "stderr-on-exit"
 )
 
 // Tools the helper advertises. Two of them exist to drive the server's own
@@ -78,10 +90,14 @@ func runHelperMCPServer(mode string) {
 			ID     *json.RawMessage `json:"id"`
 			Method string           `json:"method"`
 			Params struct {
-				Name string `json:"name"`
+				Name            string `json:"name"`
+				ProtocolVersion string `json:"protocolVersion"`
 			} `json:"params"`
 		}
 		if err := dec.Decode(&req); err != nil {
+			if mode == helperModeStderrOnExit {
+				logShutdown()
+			}
 			os.Exit(0)
 		}
 		if req.ID == nil {
@@ -95,7 +111,7 @@ func runHelperMCPServer(mode string) {
 			os.Exit(1)
 		}
 
-		if err := writeHelperResponse(out, *req.ID, helperResult(req.Method)); err != nil {
+		if err := writeHelperResponse(out, *req.ID, helperResult(req.Method, helperRevision(mode, req.Params.ProtocolVersion))); err != nil {
 			os.Exit(1)
 		}
 
@@ -107,16 +123,57 @@ func runHelperMCPServer(mode string) {
 	}
 }
 
-// helperResult builds the result payload for one MCP method.
-func helperResult(method string) any {
+// helperShutdownWrites and helperShutdownInterval size the stderr-on-exit
+// window: half a second, well inside the gateway's two-second grace period, so
+// the helper exits on its own rather than to a signal.
+const (
+	helperShutdownWrites   = 50
+	helperShutdownInterval = 10 * time.Millisecond
+)
+
+// logShutdown writes shutdown lines to stderr across the window. A write that
+// fails without killing the process — SIGPIPE ignored — exits non-zero, so the
+// test sees the failure rather than a clean exit.
+func logShutdown() {
+	for range helperShutdownWrites {
+		if _, err := os.Stderr.WriteString("helper: shutting down\n"); err != nil {
+			os.Exit(3)
+		}
+		time.Sleep(helperShutdownInterval)
+	}
+}
+
+// helperRevision is the protocolVersion the helper answers initialize with.
+func helperRevision(mode, requested string) string {
+	if mode == helperModeStatelessReply {
+		return mcpgo.ProtocolVersion20260728
+	}
+	return requested
+}
+
+// helperResult builds the result payload for one MCP method. revision is the
+// protocolVersion the helper answers with (see helperRevision).
+func helperResult(method, revision string) any {
 	switch method {
 	case "initialize":
 		return map[string]any{
-			// Echoing the client's latest version keeps the handshake valid
-			// without pinning the test to a specific revision of the spec.
-			"protocolVersion": mcpgo.LATEST_PROTOCOL_VERSION,
+			// The revision the client asked for, as a server supporting it
+			// answers, unless the mode models a stateless server. A library
+			// constant here would let the fixture negotiate something production
+			// never requests.
+			"protocolVersion": revision,
 			"capabilities":    map[string]any{"tools": map[string]any{}},
 			"serverInfo":      map[string]string{"name": "ferro-helper", "version": "0"},
+		}
+	case "server/discover":
+		if revision != mcpgo.ProtocolVersion20260728 {
+			// A stateful-only server has no such method. The library does not
+			// accept an empty object as a discovery and falls back to initialize.
+			return map[string]any{}
+		}
+		return map[string]any{
+			"supportedVersions": []string{mcpgo.ProtocolVersion20260728},
+			"capabilities":      map[string]any{"tools": map[string]any{}},
 		}
 	case "tools/list":
 		schema := map[string]any{"type": "object"}

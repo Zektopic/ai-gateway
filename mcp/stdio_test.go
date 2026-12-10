@@ -6,8 +6,11 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 	"time"
+
+	mcpgo "github.com/mark3labs/mcp-go/mcp"
 )
 
 // TestNewStdioClientInvalidCommand verifies that starting a non-existent
@@ -370,5 +373,73 @@ func TestStdioClientForceKillsAServerThatIgnoresSIGTERM(t *testing.T) {
 	}
 	if sc.cmd.ProcessState == nil {
 		t.Error("subprocess was not reaped by Close")
+	}
+}
+
+// TestStdioInitializeNegotiatesGatewayRevision checks the revision the stdio
+// session actually runs on against a stateful-only server, not just the
+// constant: the helper accepts the revision it is asked for.
+func TestStdioInitializeNegotiatesGatewayRevision(t *testing.T) {
+	reg := initHelperServer(t, "revision", helperModeServe)
+	sc, ok := helperClient(t, reg, "revision").(*stdioClient)
+	if !ok {
+		t.Fatal("helper server is not served by a stdioClient")
+	}
+	if got := sc.inner.ProtocolVersion(); got != protocolVersion {
+		t.Errorf("stdio session negotiated %q, want the gateway's %q", got, protocolVersion)
+	}
+}
+
+// TestStdioInitializeRefusesStatelessRevision covers a server that speaks the
+// stateless revision. Whichever way the session reaches it — an initialize
+// answered with it, or a server/discover the client tried first — the library
+// switches to the core where ping succeeds without I/O, which would leave the
+// server's death undetectable. The handshake must fail instead.
+func TestStdioInitializeRefusesStatelessRevision(t *testing.T) {
+	cfg := helperServerConfig(t, "stateless", helperModeStatelessReply)
+	client := newStdioClient(cfg.Name, cfg.Command, cfg.Args, cfg.Env)
+	t.Cleanup(func() {
+		if err := client.Close(); err != nil {
+			t.Errorf("Close after the refused handshake: %v", err)
+		}
+	})
+
+	_, err := client.Initialize(t.Context())
+	if err == nil {
+		t.Fatal("Initialize accepted a stateless revision negotiated through initialize; " +
+			"ping would stop reaching the server and its death would go undetected")
+	}
+	if !strings.Contains(err.Error(), mcpgo.ProtocolVersion20260728) {
+		t.Errorf("error %q does not name the revision the server negotiated", err)
+	}
+}
+
+// TestStdioCloseLetsServerLogItsShutdown covers a server that writes to stderr
+// while shutting down. The transport's Close used to close the gateway's end of
+// the stderr pipe before the server had exited, so that write killed the server
+// with SIGPIPE and Close reported "signal: broken pipe" for a clean shutdown.
+func TestStdioCloseLetsServerLogItsShutdown(t *testing.T) {
+	cfg := helperServerConfig(t, "shutdown-logger", helperModeStderrOnExit)
+	client := newStdioClient(cfg.Name, cfg.Command, cfg.Args, cfg.Env)
+	// Reaps the helper if the test stops early. Close runs once and caches its
+	// result, so the error is asserted below, not here.
+	t.Cleanup(func() { _ = client.Close() })
+	sc, ok := client.(*stdioClient)
+	if !ok {
+		t.Fatalf("newStdioClient returned %T, want *stdioClient", client)
+	}
+	if _, err := sc.Initialize(t.Context()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	if err := sc.Close(); err != nil {
+		t.Fatalf("Close = %v; a server that logs its shutdown to stderr must be able to exit cleanly", err)
+	}
+	// Close hides an exit status the gateway's own signal caused, so a nil
+	// error alone would also pass for a helper killed after the grace period.
+	// The process must have exited by itself, with status 0.
+	ps := sc.cmd.ProcessState
+	if ps == nil || !ps.Exited() || ps.ExitCode() != 0 {
+		t.Fatalf("helper process state = %v; want a clean exit with status 0", ps)
 	}
 }
