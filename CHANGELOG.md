@@ -5,6 +5,17 @@ All notable changes to Ferro Labs AI Gateway are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+Building the gateway, or a module that imports it, now needs Go 1.26.12 or
+later.
+
+### Security
+
+- Go 1.26.11 → 1.26.12 fixes GO-2026-7037, GO-2026-7039, GO-2026-7049,
+  GO-2026-7051 and GO-2026-7052 in `net/http` and `mime/multipart`.
+- `golang.org/x/net` v0.62.0 → v0.64.0 fixes GO-2026-7051 and GO-2026-7052.
+
 ## [1.6.3] — 2026-12-08
 
 The first published release with the v1.6.2 security fixes. v1.6.2 was tagged
